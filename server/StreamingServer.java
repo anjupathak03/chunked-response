@@ -7,7 +7,8 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
-
+import java.time.Instant;
+import java.util.concurrent.Executors;
 
 public class StreamingServer {
 
@@ -15,16 +16,17 @@ public class StreamingServer {
         int port = 8080;
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
 
-        server.createContext("/stream", new StreamHandler());
-        server.setExecutor(null); // default executor
+        // Endpoint: /v1/buckets/ip-iwit-controls?watch=true
+        server.createContext("/v1/buckets/ip-iwit-controls", new WatchHandler());
+        server.setExecutor(Executors.newCachedThreadPool());
 
-        System.out.println("Starting Java streaming server on http://localhost:" + port + "/stream");
-        System.out.println("Test with: curl -v http://localhost:8080/stream");
+        System.out.println("Starting Config Streaming server on:");
+        System.out.println("  http://localhost:" + port + "/v1/buckets/ip-iwit-controls?watch=true");
 
         server.start();
     }
 
-    static class StreamHandler implements HttpHandler {
+    static class WatchHandler implements HttpHandler {
         @Override
         public void handle(HttpExchange exchange) throws IOException {
             if (!"GET".equalsIgnoreCase(exchange.getRequestMethod())) {
@@ -32,62 +34,59 @@ public class StreamingServer {
                 return;
             }
 
-            System.out.println("Client connected. Starting stream...");
+            String query = exchange.getRequestURI().getQuery();
+            boolean watch = "watch=true".equals(query);
 
-            // Set headers (DO NOT set Transfer-Encoding yourself;
-            // HttpServer will add 'Transfer-Encoding: chunked' automatically
-            // when response length is 0 below).
-            exchange.getResponseHeaders().add("Content-Type", "text/plain; charset=utf-8");
-            exchange.getResponseHeaders().add("X-Content-Type-Options", "nosniff");
-
-            // responseLength = 0 -> HttpServer uses chunked Transfer-Encoding for HTTP/1.1
-            exchange.sendResponseHeaders(200, 0);
-
-            try (OutputStream os = exchange.getResponseBody()) {
-                // --- Phase 1: initial packets ---
-                for (int i = 1; i <= 3; i++) {
-                    String msg = "Sending initial data packet " + i + "...\n";
-                    System.out.print("[SERVER] " + msg);
-                    os.write(msg.getBytes());
-                    os.flush();
-                    sleepSilently(500);
+            if (!watch) {
+                String body = "{\"error\":\"watch param missing\"}\n";
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                // Fixed length response
+                exchange.sendResponseHeaders(400, body.getBytes("UTF-8").length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(body.getBytes("UTF-8"));
                 }
-
-                // --- Phase 2: pause ---
-                String pauseMsg = "\n--- Server is pausing for 5 seconds ---\n";
-                System.out.print("[SERVER] " + pauseMsg);
-                os.write(pauseMsg.getBytes());
-                os.flush();
-                sleepSilently(5000);
-
-                // --- Phase 3: resume + more packets ---
-                String resumeMsg = "\n--- Server is resuming stream ---\n";
-                System.out.print("[SERVER] " + resumeMsg);
-                os.write(resumeMsg.getBytes());
-                os.flush();
-
-                for (int i = 4; i <= 6; i++) {
-                    String msg = "Sending final data packet " + i + "...\n";
-                    System.out.print("[SERVER] " + msg);
-                    os.write(msg.getBytes());
-                    os.flush();
-                    sleepSilently(500);
-                }
-
-                // --- Phase 4: finish ---
-                String endMsg = "\n--- All data sent. Goodbye! ---\n";
-                System.out.print("[SERVER] " + endMsg);
-                os.write(endMsg.getBytes());
-                os.flush();
-                System.out.println("Stream finished. Closing connection.");
+                return;
             }
-        }
 
-        private void sleepSilently(long millis) {
+            System.out.println("Client connected with watch=true. Starting long-lived stream...");
+
+            // This makes the JDK HttpServer use "Transfer-Encoding: chunked"
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, 0); // 0 => unknown length => chunked
+
+            OutputStream os = exchange.getResponseBody();
+
             try {
-                Thread.sleep(millis);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+                int version = 1;
+
+                // Simulate a config bucket that keeps sending updates.
+                // You can increase this to keep it open for even longer.
+                while (version <= 1000) {
+                    String json = String.format(
+                        "{\"bucket\":\"ip-iwit-controls\",\"version\":%d,\"updatedAt\":\"%s\"}\n",
+                        version,
+                        Instant.now().toString()
+                    );
+
+                    os.write(json.getBytes("UTF-8"));
+                    os.flush();
+
+                    System.out.println("Sent config update version=" + version);
+
+                    version++;
+
+                    // Wait before sending next "chunk"
+                    try {
+                        Thread.sleep(3000L); // 3 seconds
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+
+                System.out.println("Finished sending updates, closing stream.");
+            } finally {
+                os.close(); // This ends the chunked response
             }
         }
     }
